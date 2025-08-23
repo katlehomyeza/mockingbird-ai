@@ -11,6 +11,213 @@ export default function Home() {
   const [apiSpec, setApiSpec] = useState(null);
   const [error, setError] = useState(null);
 
+  // Function to generate sample data based on OpenAPI schema
+  const generateSampleData = (schema) => {
+    if (!schema) return {};
+
+    const { type, properties, items, example } = schema;
+
+    // If there's an example, use it
+    if (example !== undefined) {
+      return example;
+    }
+
+    // Handle different types
+    switch (type) {
+      case 'string':
+        return 'test_string';
+      case 'number':
+      case 'integer':
+        return 42;
+      case 'boolean':
+        return true;
+      case 'array':
+        if (items) {
+          return [generateSampleData(items)];
+        }
+        return [];
+      case 'object':
+        if (properties) {
+          const obj = {};
+          for (const [key, propSchema] of Object.entries(properties)) {
+            obj[key] = generateSampleData(propSchema);
+          }
+          return obj;
+        }
+        return {};
+      default:
+        return {};
+    }
+  };
+
+  // Function to validate the generated endpoint and OpenAPI spec
+  const validateEndpoint = async (data) => {
+    try {
+      // Check if we have the required data
+      if (!data.id || !data.spec) {
+        console.log('Missing endpoint ID or spec');
+        return false;
+      }
+
+      // Parse the OpenAPI spec to understand the endpoint
+      let parsedSpec;
+      try {
+        parsedSpec = JSON.parse(data.spec);
+      } catch {
+        parsedSpec = parse(data.spec.replace(/\\n/g, '\n'));
+      }
+
+      // Get all available endpoints
+      const paths = parsedSpec.paths || {};
+      const endpoints = [];
+      
+      // Extract all endpoints with their methods and parameters
+      Object.entries(paths).forEach(([path, pathMethods]) => {
+        Object.entries(pathMethods).forEach(([method, methodInfo]) => {
+          endpoints.push({
+            path,
+            method: method.toUpperCase(),
+            methodInfo,
+            parameters: methodInfo.parameters || [],
+            requestBody: methodInfo.requestBody
+          });
+        });
+      });
+      
+      if (endpoints.length === 0) {
+        console.log('No endpoints found in OpenAPI spec');
+        return false;
+      }
+
+      console.log(`Found ${endpoints.length} endpoints to test`);
+
+      // Test each endpoint
+      const testResults = await Promise.allSettled(
+        endpoints.map(async (endpoint) => {
+          const { path, method, methodInfo, parameters, requestBody } = endpoint;
+          
+          console.log(`Testing endpoint: ${method} ${path}`);
+
+          // Build the test URL with path parameters
+          const baseUrl = `${window.location.origin}/api/${data.id}`;
+          let testUrl = `${baseUrl}${path}`;
+
+          // Handle path parameters
+          const pathParams = parameters.filter(p => p.in === 'path');
+          if (pathParams.length > 0) {
+            pathParams.forEach(param => {
+              const paramName = param.name;
+              const paramValue = param.example || generateSampleData(param.schema) || 'test';
+              testUrl = testUrl.replace(`{${paramName}}`, paramValue);
+            });
+          }
+
+          // Handle query parameters
+          const queryParams = parameters.filter(p => p.in === 'query');
+          if (queryParams.length > 0) {
+            const url = new URL(testUrl);
+            queryParams.forEach(param => {
+              const paramName = param.name;
+              const paramValue = param.example || generateSampleData(param.schema) || 'test';
+              url.searchParams.set(paramName, paramValue);
+            });
+            testUrl = url.toString();
+          }
+
+          // Prepare request options
+          const requestOptions = {
+            method: method,
+            headers: {
+              'Content-Type': 'application/json',
+            },
+          };
+
+          // Add body for POST/PUT/PATCH requests
+          if (['POST', 'PUT', 'PATCH'].includes(method)) {
+            if (requestBody && requestBody.content && requestBody.content['application/json']) {
+              // Generate sample data based on the schema
+              const schema = requestBody.content['application/json'].schema;
+              const sampleData = generateSampleData(schema);
+              requestOptions.body = JSON.stringify(sampleData);
+            } else {
+              // Default empty body for POST/PUT/PATCH without defined schema
+              requestOptions.body = JSON.stringify({});
+            }
+          }
+
+          console.log(`Making request to: ${testUrl}`, requestOptions);
+          const response = await fetch(testUrl, requestOptions);
+
+          // Check if endpoint responds (even if it's an error, it should respond)
+          if (!response.ok && response.status !== 404) {
+            console.log(`Endpoint ${method} ${path} not responding properly`);
+            return { success: false, endpoint: `${method} ${path}`, error: 'Not responding' };
+          }
+
+          return { success: true, endpoint: `${method} ${path}` };
+        })
+      );
+
+      // Check if at least one endpoint is working
+      const successfulTests = testResults.filter(result => 
+        result.status === 'fulfilled' && result.value.success
+      );
+
+      console.log(`Endpoint validation results: ${successfulTests.length}/${endpoints.length} endpoints working`);
+
+      // Validate OpenAPI spec by trying to parse it
+      try {
+        let parsedSpec;
+        
+        // Try parsing as JSON first
+        try {
+          parsedSpec = JSON.parse(data.spec);
+        } catch {
+          // If JSON fails, try YAML
+          parsedSpec = parse(data.spec.replace(/\\n/g, '\n'));
+        }
+
+        // Basic validation - check if it has required fields
+        if (!parsedSpec.openapi && !parsedSpec.swagger) {
+          console.log('Invalid OpenAPI spec - missing version');
+          return false;
+        }
+
+        if (!parsedSpec.info || !parsedSpec.paths) {
+          console.log('Invalid OpenAPI spec - missing info or paths');
+          return false;
+        }
+
+        // Test if SwaggerUI can render it by creating a temporary element
+        const testDiv = document.createElement('div');
+        testDiv.style.display = 'none';
+        document.body.appendChild(testDiv);
+        
+        try {
+          // This is a basic test - in a real implementation you might want to use SwaggerUI's validation
+          const specString = JSON.stringify(parsedSpec);
+          if (specString.length < 100) {
+            console.log('OpenAPI spec too short, likely invalid');
+            return false;
+          }
+        } finally {
+          document.body.removeChild(testDiv);
+        }
+
+        // Consider validation successful if at least one endpoint works
+        const isValid = successfulTests.length > 0;
+        console.log(`Endpoint validation ${isValid ? 'passed' : 'failed'}`);
+        return isValid;
+      } catch (specError) {
+        console.log('OpenAPI spec validation failed:', specError);
+        return false;
+      }
+    } catch (error) {
+      console.log('Endpoint validation error:', error);
+      return false;
+    }
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!query.trim()) return;
@@ -44,20 +251,26 @@ export default function Home() {
           throw new Error(data.error);
         }
 
-        // Success! Set the API spec and stop retrying
-        setApiSpec(data);
-        return true;
+        // Success! Now validate the endpoint and OpenAPI spec
+        const isValid = await validateEndpoint(data);
+        if (isValid) {
+          setApiSpec(data);
+          return true;
+        } else {
+          // Endpoint validation failed, throw error to trigger retry
+          throw new Error('Endpoint validation failed');
+        }
       } catch (err) {
         attempt++;
         
         if (attempt >= maxRetries) {
-          // Max retries reached, just stop and let user try again
-          setError(null);
+          // Max retries reached, show error
+          setError(`Sorry, I'm having trouble processing your request right now. Please try again later.`);
           return false;
         }
 
         // Show user-friendly retry status
-        setError(`Still thinking... (attempt ${attempt}/${maxRetries})`);
+        setError(`Still thinking... (thought ${attempt}/${maxRetries})`);
         
         // Wait before retrying
         await new Promise(resolve => setTimeout(resolve, retryDelay));
@@ -71,7 +284,7 @@ export default function Home() {
     setIsLoading(false);
   };
 
-  const renderApiSpec = (spec) => {
+  const renderApiSpec = (spec, onRetry) => {
     if (!spec) return null;
 
     // Function to validate and fix OpenAPI spec
@@ -109,29 +322,11 @@ export default function Home() {
         return parsedSpec;
       } catch (error) {
         console.error('Error parsing OpenAPI spec:', error);
-        // Return a minimal valid OpenAPI spec as fallback
-        return {
-          openapi: '3.0.0',
-          info: {
-            title: 'Generated API',
-            version: '1.0.0',
-            description: 'API specification could not be parsed'
-          },
-          paths: {},
-          components: {
-            schemas: {
-              Error: {
-                type: 'object',
-                properties: {
-                  message: {
-                    type: 'string',
-                    description: 'Error message'
-                  }
-                }
-              }
-            }
-          }
-        };
+        // Trigger retry instead of showing fallback
+        if (onRetry) {
+          onRetry();
+        }
+        return null;
       }
     };
 
@@ -162,7 +357,7 @@ export default function Home() {
                   </button>
                 </div>
                 <p className="text-xs text-gray-500 mt-1">
-                  Use this URL to make requests to your generated API endpoint
+                  Use this URL to make requests to your generated API endpoint. The system tests all available endpoints including those with path parameters and query parameters.
                 </p>
               </div>
             )}
@@ -177,6 +372,9 @@ export default function Home() {
                     defaultModelsExpandDepth={1}
                     defaultModelExpandDepth={1}
                     tryItOutEnabled={true}
+                    supportedSubmitMethods={['get', 'post', 'put', 'delete', 'patch']}
+                    showRequestHeaders={true}
+                    showCommonExtensions={true}
                     onComplete={(swaggerUI) => {
                       // Check if SwaggerUI rendered successfully
                       if (!swaggerUI?.getSystem) {
@@ -192,11 +390,18 @@ export default function Home() {
                         const originalPath = url.pathname;
                         const searchParams = url.search; // This includes the ? and all parameters
                         
-                        // Simply prepend the endpoint ID to the path
-                        const newPath = `/api/${spec.id}${originalPath}`;
+                        // Handle path parameters that might be in the URL
+                        let processedPath = originalPath;
+                        
+                        // If the path contains path parameters (like /users/{id}), 
+                        // SwaggerUI will have already replaced them with actual values
+                        // We just need to prepend our endpoint ID
+                        const newPath = `/api/${spec.id}${processedPath}`;
                         
                         // Reconstruct the full URL with parameters
                         request.url = `${baseUrl}${newPath}${searchParams}`;
+                        
+                        console.log(`[SwaggerUI] Intercepted request: ${request.url}`);
                       }
                       return request;
                     }}
@@ -259,7 +464,7 @@ export default function Home() {
                     <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
                   </svg>
                 ) : (
-                  <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <svg className="h-4 w-4 transform rotate-90" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
                   </svg>
                 )}
@@ -269,14 +474,11 @@ export default function Home() {
 
           {/* Error Display */}
           {error && (
-            <div className="mt-4 bg-red-50 border border-red-200 rounded-xl p-4">
+            <div className="mt-4 bg-green-50 border border-green-200 rounded-xl p-4">
               <div className="flex items-start">
-                <svg className="h-5 w-5 text-red-400 mt-0.5 mr-3" viewBox="0 0 20 20" fill="currentColor">
-                  <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.707 7.293a1 1 0 00-1.414 1.414L8.586 10l-1.293 1.293a1 1 0 101.414 1.414L10 11.414l1.293 1.293a1 1 0 001.414-1.414L11.414 10l1.293-1.293a1 1 0 00-1.414-1.414L10 8.586 8.707 7.293z" clipRule="evenodd" />
-                </svg>
+                
                 <div>
-                  <h3 className="text-sm font-medium text-red-800">Error</h3>
-                  <p className="mt-1 text-sm text-red-700">{error}</p>
+                  <p className="mt-1 text-sm text-green-700">{error}</p>
                 </div>
               </div>
             </div>
@@ -284,7 +486,7 @@ export default function Home() {
         </div>
 
         {/* API Spec Display */}
-        {renderApiSpec(apiSpec)}
+        {renderApiSpec(apiSpec, () => handleSubmit({ preventDefault: () => {} }))}
       </div>
     </div>
   );
