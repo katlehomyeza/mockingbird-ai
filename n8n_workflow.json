@@ -1,0 +1,551 @@
+{
+  "name": "My workflow",
+  "nodes": [
+    {
+      "parameters": {
+        "trigger": [
+          "app_mention"
+        ],
+        "channelId": {
+          "__rl": true,
+          "value": "C09BSLEEWBW",
+          "mode": "list",
+          "cachedResultName": "all-bbd-ai-hackathon"
+        },
+        "options": {}
+      },
+      "id": "1fc54916-9cc0-4f53-95f8-ea6015857a69",
+      "name": "Slack Trigger",
+      "type": "n8n-nodes-base.slackTrigger",
+      "typeVersion": 1,
+      "position": [
+        -736,
+        -144
+      ],
+      "webhookId": "slack-mention-webhook",
+      "credentials": {
+        "slackApi": {
+          "id": "zbOPCmjvfNq76VJp",
+          "name": "Slack account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// --- Extract OpenAI response content ---\nconst items = $input.all();\nconst openAIResponse = items[0].json;\nconst content = openAIResponse.choices?.[0]?.message?.content || '';\nconst userId = items[0].json.user || '';\nconst channel = items[0].json.channel || '';\nconst ts = items[0].json.ts || '';\n\n// --- Split content by lines and clean them ---\nconst lines = content.split(/\\r?\\n/).map(line => line.trim()).filter(Boolean);\n\n// --- Parse each line ---\nconst parsedResults = [];\n\nfor (const line of lines) {\n  // Slack-style clean-up (if still needed)\n  let cleanLine = line.replace(/<@[A-Z0-9]+>/g, '').trim();\n  cleanLine = cleanLine.replace(/^\\[\\d{1,2}:\\d{2}\\s?(AM|PM)\\]\\s*/i, '').trim();\n  cleanLine = cleanLine\n    .replace(/&quot;/g, '\"')\n    .replace(/&amp;/g, '&')\n    .replace(/&lt;/g, '<')\n    .replace(/&gt;/g, '>');\n\n  // Match \"create resourceName {schema}\"\n  const match = cleanLine.match(/create\\s+(\\w[\\w-]*)\\s+({[\\s\\S]*})/i);\n  if (!match) {\n    parsedResults.push({\n      error: 'Invalid format. Use: create resourceName {schema}',\n      originalLine: line,\n      channel,\n      thread_ts: ts\n    });\n    continue;\n  }\n\n  const resourceName = match[1];\n  const schemaText = match[2].trim();\n\n  // Parse JSON schema\n  let parsedSchema;\n  try {\n    parsedSchema = JSON.parse(schemaText);\n  } catch (e) {\n    parsedResults.push({\n      error: 'Invalid JSON schema format.',\n      details: e.message,\n      originalLine: line,\n      channel,\n      thread_ts: ts\n    });\n    continue;\n  }\n\n  // Success\n  parsedResults.push({\n    action: 'create',\n    resourceName,\n    schema: parsedSchema,\n    channel,\n    thread_ts: ts,\n    user: userId\n  });\n}\n\n// --- Return all parsed results ---\nreturn parsedResults.map(res => ({ json: res }));\n"
+      },
+      "id": "5f36d270-f9e9-446d-b111-0a7d363699e8",
+      "name": "Parse Slack Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -64,
+        -144
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.error}}",
+              "operation": "isEmpty"
+            }
+          ]
+        }
+      },
+      "id": "d58ee1f1-d3c2-4cde-831a-8b3c8a67bd56",
+      "name": "Check for Errors",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        160,
+        -144
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$vars.AZURE_OPENAI_ENDPOINT}}/openai/deployments/{{$vars.AZURE_OPENAI_DEPLOYMENT}}/chat/completions?api-version=2024-10-01-preview",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "api-key",
+              "value": "={{$vars.AZURE_OPENAI_API_KEY}}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "1ce51582-2a2c-4726-9f57-23860ce41652",
+      "name": "Generate API Code",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [
+        608,
+        -240
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "0CDZTVerZyH1jIwp",
+          "name": "Header Auth account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract the generated code from Azure OpenAI response\nconst items = $input.all();\nconst response = items[0].json;\n\n// Get the original parsed data from the \"Parse Slack Input\" node\nconst originalData = $('Parse Slack Input').all()[0].json;\nconst resourceName = originalData.resourceName || 'resource';\nconst channel = originalData.channel;\nconst thread_ts = originalData.thread_ts;\nconst schema = originalData.schema;\n\n// Extract code from OpenAI response\nlet code = '';\nif (response.choices && response.choices[0] && response.choices[0].message) {\n  code = response.choices[0].message.content;\n  // Clean up any markdown formatting that might have slipped through\n  code = code.replace(/```javascript\\n?/g, '').replace(/```\\n?/g, '').trim();\n}\n\nif (!code) {\n  return [{\n    json: {\n      error: 'Failed to generate code from AI response',\n      channel: channel,\n      thread_ts: thread_ts,\n      debug: response\n    }\n  }];\n}\n\n// Ensure the code is properly formatted for Vercel serverless\nif (!code.includes('module.exports') && !code.includes('export default')) {\n  code += '\\n\\nmodule.exports = app;';\n}\n\nlet [codeFromReponse, mockJson ] = code.split(\"splitpoint\").map(s=>s.trim());\n\n// Create timestamp for unique deployment names\nconst timestamp = Date.now();\nconst deploymentName = `mock-api-${resourceName}-${timestamp}`.toLowerCase();\n\n// Create file objects with correct structure for Vercel API v13\n// Vercel expects plain text strings, not base64\nconst files = [\n  {\n    file: `api/index.js`,\n    data: codeFromReponse // Plain text string\n  },\n  {\n    file: 'data.json',\n    data: mockJson\n  },\n  {\n    file: 'vercel.json',\n    data:JSON.stringify({\n     \"rewrites\": [\n       {\n         \"source\": \"/api/:path*\",\n         \"destination\": \"/api/index\"\n       }\n     ]\n    }, null, 2)\n  },\n  {\n    file: \"package.json\",\n    data: JSON.stringify({\n      \"name\": deploymentName,\n      \"version\": \"1.0.0\",\n      \"description\": `Mock API for ${resourceName} resource`,\n      \"main\": \"api/index.js\",\n      \"engines\": {\n        \"node\": \">=20.0.0\"\n      },\n      \"dependencies\": {\n        \"express\": \"^4.18.3\",\n        \"cors\": \"^2.8.5\"\n      },\n      \"scripts\": {\n        \"start\": \"node api/index.js\"\n      }\n    }, null, 2)\n  },\n  {\n    file: \"README.md\",\n    data: `# Mock API for ${resourceName}\\n\\nGenerated REST API with the following endpoints:\\n\\n- GET /api/${resourceName}s - Get all items\\n- GET /api/${resourceName}s/:id - Get single item\\n- POST /api/${resourceName}s - Create new item\\n- PUT /api/${resourceName}s/:id - Update item\\n- DELETE /api/${resourceName}s/:id - Delete item\\n\\nSchema: \\`${schema}\\`\\n`\n  }\n];\n\n// Create the Vercel deployment structure (correct v13 format)\nconst vercelPayload = {\n  name: deploymentName,\n  files: files,\n  target: \"production\",\n  projectSettings: {\n    framework: null,\n    buildCommand: null,\n    installCommand: null,\n    outputDirectory: null\n  },\n  channel: channel,\n  thread_ts: thread_ts,\n  resourceName: resourceName,\n  originalSchema: schema\n};\n\nreturn [{ json: vercelPayload }];"
+      },
+      "id": "ecb5f36e-fae5-4653-81e5-0c1f6255d855",
+      "name": "Prepare Vercel Deployment",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        832,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.vercel.com/v13/deployments",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $vars.VERCEL_API_TOKEN }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  \"name\": $json.name,\n  \"files\": $json.files,\n  \"target\": $json.target,\n  \"projectSettings\": $json.projectSettings\n} }}",
+        "options": {}
+      },
+      "id": "8e81b588-f992-4abe-b89b-f4151ae86efa",
+      "name": "Deploy to Vercel",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [
+        1056,
+        -240
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "jUiIOOGCLD91UNod",
+          "name": "Header Auth account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Process Vercel deployment response and prepare Slack message\nconst items = $input.all();\nconst vercelResponse = items[0].json;\nconst originalData = $('Prepare Vercel Deployment').all()[0].json;\nconst slackData = $('Parse Slack Input').all()[0].json;\n\n\nconst deploymentUrl = (vercelResponse.name ? vercelResponse.name + \".vercel.app\" : false) || vercelResponse.alias?.[0] || 'deployment-pending';\nconst resourceName = originalData.resourceName;\nconst channel = originalData.channel;\nconst thread_ts = originalData.thread_ts;\nconst status = vercelResponse.readyState || vercelResponse.state || 'READY';\n\n// Create enhanced Slack message with Swagger URLs\nconst slackMessage = `✅ *Mock API deployed successfully!*\\n\n🔗 *API URL*: https://${deploymentUrl}\n📦 *Resource*: \\`${resourceName}\\`\n🚀 *Status*: \\`${status}\\`\n⚡ *Runtime*: Node.js 20.x\n\n*👩‍💻Schema used for the api:*\n${\n  JSON.stringify(slackData.schema)\n}\n\n*📋 Available Endpoints:*\n• \\`GET\\` \\`/api/${resourceName}s\\` - Get all items\n• \\`GET\\` \\`/api/${resourceName}s/:id\\` - Get single item  \n• \\`POST\\` \\`/api/${resourceName}s\\` - Create new item\n• \\`PUT\\` \\`/api/${resourceName}s/:id\\` - Update item\n• \\`DELETE\\` \\`/api/${resourceName}s/:id\\` - Delete item\n\n*🧪 Test your API:*\n\\`\\`\\`\ncurl https://${deploymentUrl}/api/${resourceName}s\n\\`\\`\\`\n\n_API is now live and ready for testing! 🎉_`;\n\nreturn [{\n  json: {\n    channel,\n    thread_ts,\n    text: slackMessage,\n    url: deploymentUrl,\n    swaggerUrl: `https://${deploymentUrl}/swagger`,\n    openapiUrl: `https://${deploymentUrl}/openapi.json`,\n    resourceName,\n    readyState: status,\n    deployment_id: vercelResponse.id || vercelResponse.uid\n  }\n}];\n"
+      },
+      "id": "8a79c546-5640-40a9-9d53-6252ed571fb9",
+      "name": "Process Vercel Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        -336
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Handle Vercel deployment errors\nconst items = $input.all();\nconst error = items[0].json;\nconst originalData = $('Prepare Vercel Deployment').all()[0].json;\n\nconst channel = originalData?.channel || error.channel;\nconst thread_ts = originalData?.thread_ts || error.thread_ts;\n\nlet errorMessage = 'Unknown deployment error';\n\nif (error.error) {\n  if (typeof error.error === 'string') {\n    errorMessage = error.error;\n  } else if (error.error.message) {\n    errorMessage = error.error.message;\n  } else {\n    errorMessage = JSON.stringify(error.error);\n  }\n} else if (error.message) {\n  errorMessage = error.message;\n}\n\nconst slackErrorMessage = `❌ *Deployment Failed*\\n\\n*Error*: ${errorMessage}\\n\\n*Troubleshooting:*\\n• Check Vercel API token permissions\\n• Verify generated code syntax\\n• Try with a simpler schema\\n\\nPlease try again or contact support.`;\n\nreturn [{\n  json: {\n    channel: channel,\n    thread_ts: thread_ts,\n    text: slackErrorMessage,\n    originalError: error,\n    errorMessage\n  }\n}];"
+      },
+      "id": "40f63f82-beb2-45e3-89fa-a0757e1b10fa",
+      "name": "Handle Deployment Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        -144
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C09BSLEEWBW",
+          "mode": "list",
+          "cachedResultName": "all-bbd-ai-hackathon"
+        },
+        "text": "={{ \"❌ *Error*: \" + (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error, null, 2)) + \"\\n\\n*Usage:* `@bot create resourceName {schema}`\\n\\n*Example:*\\n`@bot create user {\\\"name\\\": \\\"string\\\", \\\"email\\\": \\\"string\\\", \\\"age\\\": \\\"number\\\"}`\\n\\n*Schema must be valid JSON with field types.*\" }}",
+        "otherOptions": {}
+      },
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        384,
+        -48
+      ],
+      "id": "c6a82093-ef4f-4f88-b8c3-fc280d6666bf",
+      "name": "Send a message",
+      "webhookId": "ef09898a-00a6-472a-bfa8-7a14915e1f7b",
+      "credentials": {
+        "slackApi": {
+          "id": "zbOPCmjvfNq76VJp",
+          "name": "Slack account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C09BSLEEWBW",
+          "mode": "list",
+          "cachedResultName": "all-bbd-ai-hackathon"
+        },
+        "text": "={{ typeof $json.text === 'string' ? $json.text : JSON.stringify($json.text, null, 2) }}",
+        "otherOptions": {}
+      },
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1728,
+        -144
+      ],
+      "id": "f1947ff5-9a13-4e93-9e37-058b8c38915a",
+      "name": "Send a message1",
+      "webhookId": "f5974359-9d9f-4b05-9f82-8243276fe3ef",
+      "credentials": {
+        "slackApi": {
+          "id": "zbOPCmjvfNq76VJp",
+          "name": "Slack account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C09BSLEEWBW",
+          "mode": "list",
+          "cachedResultName": "all-bbd-ai-hackathon"
+        },
+        "text": "={{ typeof $json.text === 'string' ? $json.text : JSON.stringify($json.text, null, 2) }}",
+        "otherOptions": {}
+      },
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1728,
+        -336
+      ],
+      "id": "79432fe2-c6d0-4199-9eae-c53359764f16",
+      "name": "Send a message2",
+      "webhookId": "cf450014-3409-4c1b-9359-5753f6689e48",
+      "credentials": {
+        "slackApi": {
+          "id": "zbOPCmjvfNq76VJp",
+          "name": "Slack account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "9a7f3f8a-40e5-41ac-8c2f-8310a69a8a50",
+              "leftValue": "={{ $json.errorMessage }}",
+              "rightValue": "Unknown deployment error",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "name": "filter.operator.equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1504,
+        -144
+      ],
+      "id": "fce7af12-5d42-498c-bc11-ac0f73a985ac",
+      "name": "If1"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Get the current item data from previous node\nconst inputData = $input.all()[0].json;\nconst resourceName = inputData.resourceName || 'resource';\nconst schema = inputData.schema || {};\n\n// Build the messages array\nconst messages = [\n  {\n    role: \"system\",\n    content: `You are an expert Node.js API developer. Generate a complete Vercel Serverless Function using a single file called \"index.js\" inside the api folder. Do NOT create separate route files. Handle all routes dynamically using if statements. Include full CRUD (GET, POST, PUT, DELETE), input validation, proper HTTP status codes, and CORS support. The function should import mock data from a file called 'data.json' and operate on it. Also generate the mock JSON data in the same response. Return a single string containing: 1) The API code that imports '../data.json', then 2) the mock JSON data, separated by the string 'splitpoint'. Return ONLY the combined string, no explanations or markdown. Create a Vercel Serverless Function for ${resourceName} with this schema: ${JSON.stringify(schema)}. The output must be in the combined format with 'splitpoint' separating code and JSON, so I can save the JSON as data.json and the code as index.js. i have a vercel.json that rewrites every request to api/index, so you have to handle paths yourself. note that for a path like /api/users/1?p=2, req.url.split(\"/\") will return [ 'api', 'users', '1?p=2&path=users%2F1' ], so be careful. Always return json for api responses`\n  }\n];\n\n// Build the final payload\nconst payload = {\n  messages: messages,\n  temperature: 0.7,\n  max_tokens: 15000\n};\n\n// Return as n8n output\nreturn [{ json: payload }];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        384,
+        -240
+      ],
+      "id": "e0c27f90-634b-4af6-89e1-c237d7747d1b",
+      "name": "Code"
+    },
+    {
+      "parameters": {
+        "amount": 8
+      },
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1504,
+        -336
+      ],
+      "id": "3b856314-e3f7-4818-96af-584161147cf3",
+      "name": "Wait",
+      "webhookId": "116f3615-65fb-4616-8a79-59368fd182bc"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Get the current item data from previous node\nconst inputData = $input.all()[0].json;\nconst originalMessage = inputData.text || '';\nconst userId = inputData.user || '';\nconst channel = inputData.channel || '';\nconst ts = inputData.ts || '';\n\n// Convert natural language to structured schema format\n// Example: \"create person with name string and age number\" → \"create person {\\\"name\\\":\\\"string\\\",\\\"age\\\":\\\"number\\\"}\"\n\nlet systemPrompt = `You are a schema conversion assistant. Convert natural language API creation requests into structured JSON schema format.\n\nINPUT EXAMPLES:\n- \"create person with name string and age number\" → \"create person {\\\"name\\\":\\\"string\\\",\\\"age\\\":\\\"number\\\"}\"\n- \"make a user with email string, name string, and active boolean\" → \"create user {\\\"email\\\":\\\"string\\\",\\\"name\\\":\\\"string\\\",\\\"active\\\":\\\"boolean\\\"}\"\n- \"build product with id number, title string, price number\" → \"create product {\\\"id\\\":\\\"number\\\",\\\"title\\\":\\\"string\\\",\\\"price\\\":\\\"number\\\"}\"\n\nRULES:\n1. Always start with \"create [resourceName]\"\n2. Follow with a valid JSON object containing field names and types\n3. Only use these types: string, number, boolean, object, array\n4. Remove any conversational text or explanations\n5. Return ONLY the formatted string, nothing else\n\nConvert this message: \"${originalMessage}\"`;\n\n// Build the messages array\nconst messages = [\n  {\n    role: \"system\",\n    content: systemPrompt\n  },\n  {\n    role: \"user\", \n    content: originalMessage\n  }\n];\n\n// Build the final payload\nconst payload = {\n  messages: messages,\n  temperature: 0.1, // Lower temperature for more consistent formatting\n  max_tokens: 15000\n};\n\n// Return as n8n output\nreturn [{ json: payload }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -512,
+        -144
+      ],
+      "id": "ef842250-ae5c-4919-9cac-c74be2ecebe4",
+      "name": "Code1"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$vars.AZURE_OPENAI_ENDPOINT}}/openai/deployments/{{$vars.AZURE_OPENAI_DEPLOYMENT}}/chat/completions?api-version=2024-10-01-preview",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "api-key",
+              "value": "={{$vars.AZURE_OPENAI_API_KEY}}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "51b916ce-5e6d-4799-8db0-b97a11641981",
+      "name": "Generate API Code1",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [
+        -288,
+        -144
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "0CDZTVerZyH1jIwp",
+          "name": "Header Auth account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Slack Trigger": {
+      "main": [
+        [
+          {
+            "node": "Code1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Slack Input": {
+      "main": [
+        [
+          {
+            "node": "Check for Errors",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check for Errors": {
+      "main": [
+        [
+          {
+            "node": "Code",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send a message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate API Code": {
+      "main": [
+        [
+          {
+            "node": "Prepare Vercel Deployment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Vercel Deployment": {
+      "main": [
+        [
+          {
+            "node": "Deploy to Vercel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deploy to Vercel": {
+      "main": [
+        [
+          {
+            "node": "Process Vercel Response",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Handle Deployment Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process Vercel Response": {
+      "main": [
+        [
+          {
+            "node": "Wait",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Handle Deployment Error": {
+      "main": [
+        [
+          {
+            "node": "If1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If1": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Send a message1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code": {
+      "main": [
+        [
+          {
+            "node": "Generate API Code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait": {
+      "main": [
+        [
+          {
+            "node": "Send a message2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code1": {
+      "main": [
+        [
+          {
+            "node": "Generate API Code1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate API Code1": {
+      "main": [
+        [
+          {
+            "node": "Parse Slack Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "3780b466-7902-4b51-b78e-dd8108e22871",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "ce7ae9195eb26c9fa277f0de05914b4f827cc4dc37306aaa729856ab2c2e4f4b"
+  },
+  "id": "SoBDMaxURBAMb5Ei",
+  "tags": []
+}
